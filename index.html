@@ -2686,7 +2686,6 @@ nextBtn.addEventListener('click', () => {
 
 audio.addEventListener('ended', () => {
   if (autoAdvanceTimer !== null) clearTimeout(autoAdvanceTimer);
-  resetSiennaDynamics(true);
   visualizerState.forceCollapse = true;
   startVisualizerLoop();
   autoAdvanceTimer = setTimeout(() => {
@@ -2759,13 +2758,19 @@ const visualizerState = {
   siennaBassFast: 0,
   siennaBassSlow: 0,
   siennaAccent: 0,
+  siennaFlux: 0,
   siennaPreviousBass: 0,
+  siennaPreviousSpectrum: new Float32Array(72),
   siennaKickCooldown: 0,
   siennaOnsetGuard: 0,
+  siennaSurgeX: .52,
+  siennaSurgeTargetX: .52,
   siennaSlosh: [0, 0, 0],
   siennaSloshVelocity: [0, 0, 0],
   siennaDroplets: [],
   siennaDropSerial: 0,
+  siennaDropEventSerial: 0,
+  siennaDropReturnSerial: 0,
   lastTime: 0,
   glitchReveal: 0,
   forceCollapse: false
@@ -2809,35 +2814,59 @@ function followValue(current, target, dt, attack, release) {
 function resetSiennaDynamics(clearEnvelope) {
   visualizerState.siennaDroplets.length = 0;
   visualizerState.siennaAccent = 0;
+  visualizerState.siennaFlux = 0;
   visualizerState.siennaKickCooldown = 0;
   visualizerState.siennaOnsetGuard = .14;
   visualizerState.siennaPreviousBass = 0;
+  visualizerState.siennaPreviousSpectrum.fill(0);
   if (clearEnvelope) {
     visualizerState.siennaLevel = 0;
     visualizerState.siennaBass = 0;
     visualizerState.siennaBassFast = 0;
     visualizerState.siennaBassSlow = 0;
+    visualizerState.siennaSurgeX = .52;
+    visualizerState.siennaSurgeTargetX = .52;
     visualizerState.siennaSlosh.fill(0);
     visualizerState.siennaSloshVelocity.fill(0);
   }
 }
 
 function spawnSiennaDroplets(accent) {
-  const available = Math.max(0, 5 - visualizerState.siennaDroplets.length);
-  const count = Math.min(available, accent > .68 ? 2 : 1);
-  const origins = [.29, .51, .71];
+  const available = Math.max(0, 12 - visualizerState.siennaDroplets.length);
+  const count = Math.min(available, accent > .72 ? 4 : accent > .42 ? 3 : 2);
+  const serialBase = visualizerState.siennaDropSerial;
+  const eventId = ++visualizerState.siennaDropEventSerial;
+  visualizerState.siennaSurgeTargetX = Math.max(.3, Math.min(.7,
+    visualizerState.siennaSurgeX + ((serialBase % 5) - 2) * .035));
+  visualizerState.siennaSloshVelocity[0] += 1.7 + accent * 2.8;
+  visualizerState.siennaSloshVelocity[1] -= .55 + accent * .9;
+  visualizerState.siennaSloshVelocity[2] += .65 + accent * 1.1;
   for (let index = 0; index < count; index++) {
     const serial = visualizerState.siennaDropSerial++;
-    const lane = (serial + index * 2) % origins.length;
+    const width = Math.max(1, canvas.offsetWidth);
+    const height = Math.max(1, canvas.offsetHeight);
+    const inset = Math.min(48, width * .085);
+    const liquidWidth = width - inset * 2;
+    const offset = (index - (count - 1) / 2) * (.026 + accent * .008);
+    const nx = Math.max(.18, Math.min(.82, visualizerState.siennaSurgeX + offset));
+    const radius = 1.55 + accent * 1.55 - index * .1;
+    const sourceY = getSiennaSurfaceY(nx, width, height, 0) - radius - .8;
+    const safeRise = Math.max(7, Math.min(sourceY - radius - 7,
+      12 + accent * 9 + (index % 2) * 2));
+    const gravity = 128 + index * 9;
+    const launchSpeed = Math.sqrt(2 * gravity * safeRise);
     visualizerState.siennaDroplets.push({
-      x: origins[lane] + ((serial % 3) - 1) * .018,
-      drift: ((serial % 5) - 2) * 3.2,
-      rise: 0,
-      velocity: -(26 + accent * 27 + index * 4),
-      gravity: 122 + index * 10,
-      radius: 1.45 + accent * 1.35 - index * .12,
+      id: serial,
+      eventId,
+      x: (inset + nx * liquidWidth) / width,
+      y: sourceY / height,
+      vx: ((index - (count - 1) / 2) * (8 + accent * 5)
+        + visualizerState.siennaSloshVelocity[0] * 1.8) / width,
+      vy: -(launchSpeed + index * 1.4) / height,
+      gravity: gravity / height,
+      radius,
       age: 0,
-      life: .48 + accent * .14 + index * .025
+      life: 2.15 + accent * .2 + index * .03
     });
   }
 }
@@ -2845,6 +2874,7 @@ function spawnSiennaDroplets(accent) {
 function sampleSiennaAudio(dt) {
   let levelTarget = 0;
   let bassTarget = 0;
+  let spectralFlux = 0;
   const playing = analyser && dataArray && !audio.paused && !audio.ended;
   if (playing) {
     let totalPower = 0;
@@ -2860,6 +2890,10 @@ function sampleSiennaAudio(dt) {
         bassPower += squared;
         bassCount++;
       }
+      const previous = visualizerState.siennaPreviousSpectrum[index];
+      const rise = Math.max(0, dataArray[index] - previous) / 255;
+      spectralFlux += rise * (index < 18 ? 1.65 : .42);
+      visualizerState.siennaPreviousSpectrum[index] = dataArray[index];
     }
     const absoluteLevel = Math.sqrt(totalPower / Math.max(1, totalCount)) / 255;
     const absoluteBass = Math.sqrt(bassPower / Math.max(1, bassCount)) / 255;
@@ -2867,17 +2901,21 @@ function sampleSiennaAudio(dt) {
     bassTarget = Math.pow(Math.max(0, Math.min(1, (absoluteBass - .04) / .76)), 1.65);
   }
 
-  visualizerState.siennaLevel = followValue(visualizerState.siennaLevel, levelTarget, dt, .075, .34);
-  visualizerState.siennaBass = followValue(visualizerState.siennaBass, bassTarget, dt, .055, .3);
-  visualizerState.siennaBassFast = followValue(visualizerState.siennaBassFast, bassTarget, dt, .032, .12);
-  visualizerState.siennaBassSlow = followValue(visualizerState.siennaBassSlow, bassTarget, dt, .22, .52);
+  const releaseScale = playing ? 1 : 1.65;
+  visualizerState.siennaLevel = followValue(visualizerState.siennaLevel, levelTarget, dt, .075, .34 * releaseScale);
+  visualizerState.siennaBass = followValue(visualizerState.siennaBass, bassTarget, dt, .055, .3 * releaseScale);
+  visualizerState.siennaBassFast = followValue(visualizerState.siennaBassFast, bassTarget, dt, .032, .12 * releaseScale);
+  visualizerState.siennaBassSlow = followValue(visualizerState.siennaBassSlow, bassTarget, dt, .22, .52 * releaseScale);
+  const fluxTarget = Math.max(0, Math.min(1, spectralFlux / 4.2));
+  visualizerState.siennaFlux = followValue(visualizerState.siennaFlux, fluxTarget, dt, .018, .11);
   const bassStep = Math.max(0, bassTarget - visualizerState.siennaPreviousBass);
   const transientTarget = Math.max(0, Math.min(1,
-    (visualizerState.siennaBassFast - visualizerState.siennaBassSlow - .028) * 5.4
-      + Math.max(0, bassStep - .018) * 2.8
+    (visualizerState.siennaBassFast - visualizerState.siennaBassSlow - .018) * 5.2
+      + Math.max(0, bassStep - .012) * 2.6
+      + visualizerState.siennaFlux * 1.45
   ));
   visualizerState.siennaAccent = followValue(visualizerState.siennaAccent, transientTarget, dt, .026, .2);
-  visualizerState.siennaPreviousBass = bassTarget;
+  if (playing) visualizerState.siennaPreviousBass = bassTarget;
   visualizerState.siennaKickCooldown = Math.max(0, visualizerState.siennaKickCooldown - dt);
   visualizerState.siennaOnsetGuard = Math.max(0, visualizerState.siennaOnsetGuard - dt);
 
@@ -2885,13 +2923,16 @@ function sampleSiennaAudio(dt) {
     && document.documentElement.dataset.theme === 'sienna'
     && visualizerState.siennaOnsetGuard <= 0
     && visualizerState.siennaKickCooldown <= 0
-    && visualizerState.siennaBass > .31
-    && visualizerState.siennaAccent > .34;
+    && bassTarget > .18
+    && visualizerState.siennaBass > .2
+    && (visualizerState.siennaAccent > .17 || visualizerState.siennaFlux > .055);
   if (canToss) {
-    spawnSiennaDroplets(visualizerState.siennaAccent);
-    visualizerState.siennaKickCooldown = .18 + (1 - visualizerState.siennaAccent) * .12;
+    const tossStrength = Math.max(visualizerState.siennaAccent,
+      Math.min(1, visualizerState.siennaBass * .62 + visualizerState.siennaFlux * 1.5));
+    spawnSiennaDroplets(tossStrength);
+    visualizerState.siennaKickCooldown = .085 + (1 - tossStrength) * .075;
   }
-  if (!playing || reduceMotion.matches) visualizerState.siennaDroplets.length = 0;
+  if (reduceMotion.matches) visualizerState.siennaDroplets.length = 0;
 }
 
 function sampleVisualizerAudio(dt) {
@@ -2925,55 +2966,67 @@ function sampleVisualizerAudio(dt) {
 }
 
 function liquidRadiusAt(x, layer, side) {
-  const flow = visualizerState.siennaFlow + (layer ? .42 : 0);
   const motionScale = reduceMotion.matches ? 0 : 1;
   const level = visualizerState.siennaLevel * motionScale;
   const bass = visualizerState.siennaBass * motionScale;
   const accent = visualizerState.siennaAccent * motionScale;
-  const direction = side === 'upper' ? 1 : -1;
   const taper = Math.pow(Math.max(0, Math.sin(Math.PI * x)), .52);
-  const centers = [
-    .3 + (.07 + level * .075) * Math.sin(flow * .92) + visualizerState.siennaSlosh[0] * .032,
-    .52 + (.08 + level * .085) * Math.sin(flow * 1.03 + 2.1) + visualizerState.siennaSlosh[1] * .036,
-    .72 + (.065 + level * .072) * Math.sin(flow * .86 + 4.2) + visualizerState.siennaSlosh[2] * .03
-  ];
-  const widths = [.15, .135, .125];
-  const drives = [bass, level * .82 + bass * .18, level * .68 + accent * .32];
-  const weights = [29, 24, 21];
-  const pressure = [13, 10, 8];
-  let body = 3.5 + level * 2.6 + bass * 1.8;
+  const surge = Math.max(0, visualizerState.siennaSlosh[0]);
+  const recoil = visualizerState.siennaSlosh[1];
+  const pool = Math.max(0, visualizerState.siennaSlosh[2]);
+  const center = visualizerState.siennaSurgeX + (layer ? -.012 : .008);
+  const mainWidth = .058 + level * .018 + Math.max(0, recoil) * .008;
+  const shoulderWidth = .13 + level * .035;
+  const mainDistance = (x - center) / mainWidth;
+  const shoulderDistance = (x - center) / shoulderWidth;
+  const main = Math.exp(-mainDistance * mainDistance);
+  const shoulder = Math.exp(-shoulderDistance * shoulderDistance);
+  const counterCenter = center + (center < .5 ? .2 : -.2);
+  const counterDistance = (x - counterCenter) / .16;
+  const counter = Math.exp(-counterDistance * counterDistance);
+  const quietSwell = Math.exp(-Math.pow((x - .5) / .3, 2));
+  const uplift = main * (surge * 11 + bass * 9 + accent * 8)
+    + shoulder * (surge * 3.8 + bass * 2.8);
+  let body = 4 + quietSwell * level * 2.5;
 
-  for (let index = 0; index < centers.length; index++) {
-    const wake = direction * (.009 + level * .015 + index * .003)
-      * Math.sin(flow * (1.08 + index * .13) + index);
-    const distance = (x - centers[index] - wake) / widths[index];
-    body += Math.exp(-distance * distance)
-      * (drives[index] * weights[index] + accent * pressure[index] * (side === 'upper' ? 1.35 : .42));
-  }
-
-  // Broad, delayed bridges let neighbouring lobes merge through soft necks
-  // instead of making the whole silhouette expand and contract as one strip.
-  for (let index = 0; index < centers.length - 1; index++) {
-    const bridgeCenter = (centers[index] + centers[index + 1]) * .5
-      + direction * .012 * Math.sin(flow * .64 + index * 1.7);
-    const bridgeDistance = (x - bridgeCenter) / .18;
-    body += Math.exp(-bridgeDistance * bridgeDistance) * (level * 3.1 + bass * 1.6);
+  if (side === 'upper') {
+    body += uplift;
+    body += shoulder * (level * 5.2 + pool * 1.8);
+    body += main * (bass * 7 + accent * 8);
+    body += counter * (level * 2.2 + Math.max(0, recoil) * 1.6);
+  } else {
+    // Material is pulled upward locally while low side reservoirs remain broad and calm.
+    const sideReservoirs = Math.exp(-Math.pow((x - center - .14) / .13, 2))
+      + Math.exp(-Math.pow((x - center + .14) / .13, 2));
+    body += quietSwell * level * 1.6 + sideReservoirs * (pool * 1.6 + bass * .9);
+    body += counter * (level * 1.5 + pool * 1.2);
+    body -= main * Math.min(2.2, surge * 1.4 + accent * .8);
+    body = Math.max(2.5, body);
   }
 
   const layerScale = layer ? 1.08 : 1;
   const sideScale = side === 'upper' ? 1 : .82;
   const value = taper * body * layerScale * sideScale;
-  const limit = side === 'upper' ? (layer ? 41 : 37) : (layer ? 34 : 30);
+  const limit = side === 'upper' ? (layer ? 54 : 50) : (layer ? 22 : 20);
   return limit * Math.tanh(value / limit);
 }
 
-function buildLiquidLayer(width, center, layer) {
+function getSiennaLayerCenter(height, layer) {
+  return height * .67 + (layer ? 2 : 0);
+}
+
+function getSiennaSurfaceY(x, width, height, layer) {
+  return getSiennaLayerCenter(height, layer) - liquidRadiusAt(x, layer, 'upper');
+}
+
+function buildLiquidLayer(width, height, layer) {
   const steps = 30;
   const inset = Math.min(48, width * .085);
   const liquidWidth = width - inset * 2;
   const upper = [];
   const lower = [];
   const envelope = [];
+  const center = getSiennaLayerCenter(height, layer);
   for (let index = 0; index <= steps; index++) {
     const ratio = index / steps;
     const x = inset + ratio * liquidWidth;
@@ -3014,9 +3067,8 @@ function fillLiquidLayer(layer, gradient) {
 }
 
 function drawSiennaLiquid(width, height) {
-  const center = height / 2;
-  const backgroundLayer = buildLiquidLayer(width, center + 3, 1);
-  const foregroundLayer = buildLiquidLayer(width, center, 0);
+  const backgroundLayer = buildLiquidLayer(width, height, 1);
+  const foregroundLayer = buildLiquidLayer(width, height, 0);
 
   const backgroundGradient = ctx.createLinearGradient(0, 0, width, 0);
   const foregroundGradient = ctx.createLinearGradient(0, 0, width, 0);
@@ -3035,37 +3087,81 @@ function drawSiennaLiquid(width, height) {
 }
 
 function updateSiennaMotion(dt) {
-  const drive = visualizerState.siennaLevel * .66 + visualizerState.siennaBass * 1.18
-    + visualizerState.siennaAccent * .72;
+  const impact = visualizerState.siennaBass * .58 + visualizerState.siennaAccent * .92;
+  const targets = [
+    impact * .72,
+    visualizerState.siennaLevel * .2 - visualizerState.siennaAccent * .28,
+    visualizerState.siennaLevel * .36 + visualizerState.siennaBass * .22
+  ];
+  const springs = [17, 9, 7];
+  const damping = [6.5, 4.8, 4.2];
   for (let index = 0; index < visualizerState.siennaSlosh.length; index++) {
-    const target = drive * Math.sin(visualizerState.siennaFlow * (1.12 + index * .14) + index * 2.05);
-    const velocity = visualizerState.siennaSloshVelocity[index]
-      + (target - visualizerState.siennaSlosh[index]) * (13 + index * 1.4) * dt;
-    visualizerState.siennaSloshVelocity[index] = velocity * Math.exp(-(4.7 + index * .35) * dt);
+    visualizerState.siennaSloshVelocity[index] +=
+      (targets[index] - visualizerState.siennaSlosh[index]) * springs[index] * dt;
+    visualizerState.siennaSloshVelocity[index] *= Math.exp(-damping[index] * dt);
     visualizerState.siennaSlosh[index] += visualizerState.siennaSloshVelocity[index] * dt;
   }
+  visualizerState.siennaSlosh[0] = Math.max(-.28, Math.min(1.55, visualizerState.siennaSlosh[0]));
+  visualizerState.siennaSlosh[1] = Math.max(-.8, Math.min(.8, visualizerState.siennaSlosh[1]));
+  visualizerState.siennaSlosh[2] = Math.max(-.25, Math.min(1.1, visualizerState.siennaSlosh[2]));
+  const travel = 1 - Math.exp(-dt / (.18 + visualizerState.siennaBass * .08));
+  visualizerState.siennaSurgeX +=
+    (visualizerState.siennaSurgeTargetX - visualizerState.siennaSurgeX) * travel;
   for (const droplet of visualizerState.siennaDroplets) {
     droplet.age += dt;
-    droplet.rise += droplet.velocity * dt;
-    droplet.velocity += droplet.gravity * dt;
+    droplet.x += droplet.vx * dt;
+    droplet.y += droplet.vy * dt;
+    droplet.vy += droplet.gravity * dt;
   }
-  visualizerState.siennaDroplets = visualizerState.siennaDroplets
-    .filter(droplet => droplet.age < droplet.life && droplet.rise < 4);
+  const width = Math.max(1, canvas.offsetWidth);
+  const height = Math.max(1, canvas.offsetHeight);
+  visualizerState.siennaDroplets = visualizerState.siennaDroplets.filter(droplet => {
+    if (droplet.age >= droplet.life || droplet.x < -.05 || droplet.x > 1.05) return false;
+    const inset = Math.min(48, width * .085);
+    const liquidWidth = width - inset * 2;
+    const surfaceX = Math.max(0, Math.min(1, (droplet.x * width - inset) / liquidWidth));
+    const surfaceY = getSiennaSurfaceY(surfaceX, width, height, 0);
+    const y = droplet.y * height;
+    if (droplet.vy > 0 && y + droplet.radius >= surfaceY) {
+      visualizerState.siennaDropReturnSerial++;
+      return false;
+    }
+    return true;
+  });
+}
+
+function siennaMotionRemaining() {
+  return visualizerState.siennaLevel > .004
+    || visualizerState.siennaBass > .004
+    || visualizerState.siennaAccent > .004
+    || visualizerState.siennaFlux > .004
+    || visualizerState.siennaDroplets.length > 0
+    || visualizerState.siennaSlosh.some((value, index) =>
+      Math.abs(value) > .004 || Math.abs(visualizerState.siennaSloshVelocity[index]) > .004);
+}
+
+function finishSiennaRest() {
+  if (!audio.paused && !audio.ended || siennaMotionRemaining()) return;
+  visualizerState.siennaLevel = 0;
+  visualizerState.siennaBass = 0;
+  visualizerState.siennaBassFast = 0;
+  visualizerState.siennaBassSlow = 0;
+  visualizerState.siennaAccent = 0;
+  visualizerState.siennaFlux = 0;
+  visualizerState.siennaSlosh.fill(0);
+  visualizerState.siennaSloshVelocity.fill(0);
 }
 
 function drawSiennaDroplets(width, height) {
   if (reduceMotion.matches || !visualizerState.siennaDroplets.length) return;
-  const inset = Math.min(48, width * .085);
-  const liquidWidth = width - inset * 2;
-  const center = height / 2;
   for (const droplet of visualizerState.siennaDroplets) {
-    const x = inset + droplet.x * liquidWidth + droplet.drift * droplet.age;
-    const sourceY = center - liquidRadiusAt(droplet.x, 0, 'upper') - 1.5;
+    const x = droplet.x * width;
+    const y = droplet.y * height;
     const progress = droplet.age / droplet.life;
-    const alpha = Math.sin(Math.PI * Math.min(1, progress)) * .82;
-    const stretch = 1 + Math.max(0, -droplet.velocity) / 72;
+    const alpha = Math.sin(Math.PI * Math.min(1, progress)) * .88;
+    const stretch = 1 + Math.max(0, -droplet.vy * height) / 145;
     ctx.beginPath();
-    ctx.ellipse(x, sourceY + droplet.rise, droplet.radius, droplet.radius * stretch, 0, 0, Math.PI * 2);
+    ctx.ellipse(x, y, droplet.radius, droplet.radius * stretch, 0, 0, Math.PI * 2);
     ctx.fillStyle = 'rgba(247,142,98,' + alpha + ')';
     ctx.fill();
   }
@@ -3134,11 +3230,14 @@ function renderVisualizer(timestamp, sampleAudio) {
   if (sampleAudio) sampleVisualizerAudio(dt);
   if (!reduceMotion.matches && !audio.paused) {
     visualizerState.clock += dt * (1.65 + visualizerState.energy * 1.7);
-    if (document.documentElement.dataset.theme === 'sienna') {
-      visualizerState.siennaFlow += dt * (.14 + visualizerState.siennaLevel * .9
-        + visualizerState.siennaBass * 1.48 + visualizerState.siennaAccent * .72);
-      updateSiennaMotion(dt);
-    }
+  }
+  if (!reduceMotion.matches && document.documentElement.dataset.theme === 'sienna'
+      && (!audio.paused || siennaMotionRemaining())) {
+    const activeBase = audio.paused || audio.ended ? 0 : .14;
+    visualizerState.siennaFlow += dt * (activeBase + visualizerState.siennaLevel * .9
+      + visualizerState.siennaBass * 1.48 + visualizerState.siennaAccent * .72);
+    updateSiennaMotion(dt);
+    finishSiennaRest();
   }
   ctx.clearRect(0, 0, dimensions.width, dimensions.height);
   if (document.documentElement.dataset.theme === 'sienna') {
@@ -3150,6 +3249,7 @@ function renderVisualizer(timestamp, sampleAudio) {
 
 function visualizerNeedsAnotherFrame() {
   if (!audio.paused && !audio.ended) return true;
+  if (document.documentElement.dataset.theme === 'sienna' && siennaMotionRemaining()) return true;
   return visualizerState.energy > .003 || visualizerState.glitchReveal > .003;
 }
 
@@ -3226,8 +3326,13 @@ reduceMotion.addEventListener('change', () => {
 });
 audio.addEventListener('play', startVisualizerLoop);
 audio.addEventListener('pause', () => {
-  resetSiennaDynamics(true);
-  if (reduceMotion.matches) renderVisualizer(performance.now(), true);
+  visualizerState.siennaOnsetGuard = .1;
+  if (reduceMotion.matches) {
+    resetSiennaDynamics(true);
+    renderVisualizer(performance.now(), true);
+  } else {
+    startVisualizerLoop();
+  }
 });
 
 // Инициализация
