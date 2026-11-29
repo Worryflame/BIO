@@ -2636,6 +2636,7 @@ function renderPlaylist() {
 
 // Загрузка трека
 function loadTrack(index) {
+  resetSiennaDynamics(true);
   audio.src = tracks[index].src;
   trackTitle.textContent = tracks[index].title;
   lyricsEl.textContent = '';
@@ -2685,6 +2686,7 @@ nextBtn.addEventListener('click', () => {
 
 audio.addEventListener('ended', () => {
   if (autoAdvanceTimer !== null) clearTimeout(autoAdvanceTimer);
+  resetSiennaDynamics(true);
   visualizerState.forceCollapse = true;
   startVisualizerLoop();
   autoAdvanceTimer = setTimeout(() => {
@@ -2752,6 +2754,18 @@ const visualizerState = {
   bands: [0, 0, 0],
   clock: 0,
   siennaFlow: 0,
+  siennaLevel: 0,
+  siennaBass: 0,
+  siennaBassFast: 0,
+  siennaBassSlow: 0,
+  siennaAccent: 0,
+  siennaPreviousBass: 0,
+  siennaKickCooldown: 0,
+  siennaOnsetGuard: 0,
+  siennaSlosh: [0, 0, 0],
+  siennaSloshVelocity: [0, 0, 0],
+  siennaDroplets: [],
+  siennaDropSerial: 0,
   lastTime: 0,
   glitchReveal: 0,
   forceCollapse: false
@@ -2792,6 +2806,94 @@ function followValue(current, target, dt, attack, release) {
   return current + (target - current) * amount;
 }
 
+function resetSiennaDynamics(clearEnvelope) {
+  visualizerState.siennaDroplets.length = 0;
+  visualizerState.siennaAccent = 0;
+  visualizerState.siennaKickCooldown = 0;
+  visualizerState.siennaOnsetGuard = .14;
+  visualizerState.siennaPreviousBass = 0;
+  if (clearEnvelope) {
+    visualizerState.siennaLevel = 0;
+    visualizerState.siennaBass = 0;
+    visualizerState.siennaBassFast = 0;
+    visualizerState.siennaBassSlow = 0;
+    visualizerState.siennaSlosh.fill(0);
+    visualizerState.siennaSloshVelocity.fill(0);
+  }
+}
+
+function spawnSiennaDroplets(accent) {
+  const available = Math.max(0, 5 - visualizerState.siennaDroplets.length);
+  const count = Math.min(available, accent > .68 ? 2 : 1);
+  const origins = [.29, .51, .71];
+  for (let index = 0; index < count; index++) {
+    const serial = visualizerState.siennaDropSerial++;
+    const lane = (serial + index * 2) % origins.length;
+    visualizerState.siennaDroplets.push({
+      x: origins[lane] + ((serial % 3) - 1) * .018,
+      drift: ((serial % 5) - 2) * 3.2,
+      rise: 0,
+      velocity: -(26 + accent * 27 + index * 4),
+      gravity: 122 + index * 10,
+      radius: 1.45 + accent * 1.35 - index * .12,
+      age: 0,
+      life: .48 + accent * .14 + index * .025
+    });
+  }
+}
+
+function sampleSiennaAudio(dt) {
+  let levelTarget = 0;
+  let bassTarget = 0;
+  const playing = analyser && dataArray && !audio.paused && !audio.ended;
+  if (playing) {
+    let totalPower = 0;
+    let totalCount = 0;
+    let bassPower = 0;
+    let bassCount = 0;
+    const totalEnd = Math.min(72, dataArray.length);
+    for (let index = 1; index < totalEnd; index++) {
+      const squared = dataArray[index] * dataArray[index];
+      totalPower += squared;
+      totalCount++;
+      if (index < 14) {
+        bassPower += squared;
+        bassCount++;
+      }
+    }
+    const absoluteLevel = Math.sqrt(totalPower / Math.max(1, totalCount)) / 255;
+    const absoluteBass = Math.sqrt(bassPower / Math.max(1, bassCount)) / 255;
+    levelTarget = Math.pow(Math.max(0, Math.min(1, (absoluteLevel - .035) / .74)), 1.45);
+    bassTarget = Math.pow(Math.max(0, Math.min(1, (absoluteBass - .04) / .76)), 1.65);
+  }
+
+  visualizerState.siennaLevel = followValue(visualizerState.siennaLevel, levelTarget, dt, .075, .34);
+  visualizerState.siennaBass = followValue(visualizerState.siennaBass, bassTarget, dt, .055, .3);
+  visualizerState.siennaBassFast = followValue(visualizerState.siennaBassFast, bassTarget, dt, .032, .12);
+  visualizerState.siennaBassSlow = followValue(visualizerState.siennaBassSlow, bassTarget, dt, .22, .52);
+  const bassStep = Math.max(0, bassTarget - visualizerState.siennaPreviousBass);
+  const transientTarget = Math.max(0, Math.min(1,
+    (visualizerState.siennaBassFast - visualizerState.siennaBassSlow - .028) * 5.4
+      + Math.max(0, bassStep - .018) * 2.8
+  ));
+  visualizerState.siennaAccent = followValue(visualizerState.siennaAccent, transientTarget, dt, .026, .2);
+  visualizerState.siennaPreviousBass = bassTarget;
+  visualizerState.siennaKickCooldown = Math.max(0, visualizerState.siennaKickCooldown - dt);
+  visualizerState.siennaOnsetGuard = Math.max(0, visualizerState.siennaOnsetGuard - dt);
+
+  const canToss = playing && !reduceMotion.matches
+    && document.documentElement.dataset.theme === 'sienna'
+    && visualizerState.siennaOnsetGuard <= 0
+    && visualizerState.siennaKickCooldown <= 0
+    && visualizerState.siennaBass > .31
+    && visualizerState.siennaAccent > .34;
+  if (canToss) {
+    spawnSiennaDroplets(visualizerState.siennaAccent);
+    visualizerState.siennaKickCooldown = .18 + (1 - visualizerState.siennaAccent) * .12;
+  }
+  if (!playing || reduceMotion.matches) visualizerState.siennaDroplets.length = 0;
+}
+
 function sampleVisualizerAudio(dt) {
   let targets = [0, 0, 0];
   let rawEnergy = 0;
@@ -2809,6 +2911,7 @@ function sampleVisualizerAudio(dt) {
     });
     rawEnergy = Math.min(1, targets[0] * .48 + targets[1] * .37 + targets[2] * .15);
   }
+  sampleSiennaAudio(dt);
   visualizerState.energy = followValue(visualizerState.energy, rawEnergy, dt, .18, .38);
   visualizerState.bands = visualizerState.bands.map((value, index) =>
     followValue(value, targets[index], dt, .2 + index * .025, .42)
@@ -2823,26 +2926,29 @@ function sampleVisualizerAudio(dt) {
 
 function liquidRadiusAt(x, layer, side) {
   const flow = visualizerState.siennaFlow + (layer ? .42 : 0);
-  const [low, mid, high] = visualizerState.bands;
-  const energy = visualizerState.energy;
+  const motionScale = reduceMotion.matches ? 0 : 1;
+  const level = visualizerState.siennaLevel * motionScale;
+  const bass = visualizerState.siennaBass * motionScale;
+  const accent = visualizerState.siennaAccent * motionScale;
   const direction = side === 'upper' ? 1 : -1;
   const taper = Math.pow(Math.max(0, Math.sin(Math.PI * x)), .52);
   const centers = [
-    .3 + .16 * Math.sin(flow * .62),
-    .52 + .18 * Math.sin(flow * .7 + 2.1),
-    .72 + .15 * Math.sin(flow * .58 + 4.2)
+    .3 + (.07 + level * .075) * Math.sin(flow * .92) + visualizerState.siennaSlosh[0] * .032,
+    .52 + (.08 + level * .085) * Math.sin(flow * 1.03 + 2.1) + visualizerState.siennaSlosh[1] * .036,
+    .72 + (.065 + level * .072) * Math.sin(flow * .86 + 4.2) + visualizerState.siennaSlosh[2] * .03
   ];
-  const widths = [.135, .12, .11];
-  const drives = [low, mid, high];
-  const weights = [24, 22, 20];
-  const pressure = [10, 13, 12];
-  let body = 4.2 + energy * 1.4;
+  const widths = [.15, .135, .125];
+  const drives = [bass, level * .82 + bass * .18, level * .68 + accent * .32];
+  const weights = [29, 24, 21];
+  const pressure = [13, 10, 8];
+  let body = 3.5 + level * 2.6 + bass * 1.8;
 
   for (let index = 0; index < centers.length; index++) {
-    const wake = direction * (.012 + index * .004) * Math.sin(flow * (.8 + index * .11) + index);
+    const wake = direction * (.009 + level * .015 + index * .003)
+      * Math.sin(flow * (1.08 + index * .13) + index);
     const distance = (x - centers[index] - wake) / widths[index];
     body += Math.exp(-distance * distance)
-      * (drives[index] * weights[index] * .72 + energy * pressure[index]);
+      * (drives[index] * weights[index] + accent * pressure[index] * (side === 'upper' ? 1.35 : .42));
   }
 
   // Broad, delayed bridges let neighbouring lobes merge through soft necks
@@ -2851,7 +2957,7 @@ function liquidRadiusAt(x, layer, side) {
     const bridgeCenter = (centers[index] + centers[index + 1]) * .5
       + direction * .012 * Math.sin(flow * .64 + index * 1.7);
     const bridgeDistance = (x - bridgeCenter) / .18;
-    body += Math.exp(-bridgeDistance * bridgeDistance) * energy * 3.4;
+    body += Math.exp(-bridgeDistance * bridgeDistance) * (level * 3.1 + bass * 1.6);
   }
 
   const layerScale = layer ? 1.08 : 1;
@@ -2925,6 +3031,44 @@ function drawSiennaLiquid(width, height) {
   foregroundGradient.addColorStop(1, 'rgba(159,65,53,.34)');
   fillLiquidLayer(backgroundLayer, backgroundGradient);
   fillLiquidLayer(foregroundLayer, foregroundGradient);
+  drawSiennaDroplets(width, height);
+}
+
+function updateSiennaMotion(dt) {
+  const drive = visualizerState.siennaLevel * .66 + visualizerState.siennaBass * 1.18
+    + visualizerState.siennaAccent * .72;
+  for (let index = 0; index < visualizerState.siennaSlosh.length; index++) {
+    const target = drive * Math.sin(visualizerState.siennaFlow * (1.12 + index * .14) + index * 2.05);
+    const velocity = visualizerState.siennaSloshVelocity[index]
+      + (target - visualizerState.siennaSlosh[index]) * (13 + index * 1.4) * dt;
+    visualizerState.siennaSloshVelocity[index] = velocity * Math.exp(-(4.7 + index * .35) * dt);
+    visualizerState.siennaSlosh[index] += visualizerState.siennaSloshVelocity[index] * dt;
+  }
+  for (const droplet of visualizerState.siennaDroplets) {
+    droplet.age += dt;
+    droplet.rise += droplet.velocity * dt;
+    droplet.velocity += droplet.gravity * dt;
+  }
+  visualizerState.siennaDroplets = visualizerState.siennaDroplets
+    .filter(droplet => droplet.age < droplet.life && droplet.rise < 4);
+}
+
+function drawSiennaDroplets(width, height) {
+  if (reduceMotion.matches || !visualizerState.siennaDroplets.length) return;
+  const inset = Math.min(48, width * .085);
+  const liquidWidth = width - inset * 2;
+  const center = height / 2;
+  for (const droplet of visualizerState.siennaDroplets) {
+    const x = inset + droplet.x * liquidWidth + droplet.drift * droplet.age;
+    const sourceY = center - liquidRadiusAt(droplet.x, 0, 'upper') - 1.5;
+    const progress = droplet.age / droplet.life;
+    const alpha = Math.sin(Math.PI * Math.min(1, progress)) * .82;
+    const stretch = 1 + Math.max(0, -droplet.velocity) / 72;
+    ctx.beginPath();
+    ctx.ellipse(x, sourceY + droplet.rise, droplet.radius, droplet.radius * stretch, 0, 0, Math.PI * 2);
+    ctx.fillStyle = 'rgba(247,142,98,' + alpha + ')';
+    ctx.fill();
+  }
 }
 
 function roundedCapsule(x, y, width, height, color, alpha) {
@@ -2991,7 +3135,9 @@ function renderVisualizer(timestamp, sampleAudio) {
   if (!reduceMotion.matches && !audio.paused) {
     visualizerState.clock += dt * (1.65 + visualizerState.energy * 1.7);
     if (document.documentElement.dataset.theme === 'sienna') {
-      visualizerState.siennaFlow += dt * (.42 + visualizerState.energy * 1.08);
+      visualizerState.siennaFlow += dt * (.14 + visualizerState.siennaLevel * .9
+        + visualizerState.siennaBass * 1.48 + visualizerState.siennaAccent * .72);
+      updateSiennaMotion(dt);
     }
   }
   ctx.clearRect(0, 0, dimensions.width, dimensions.height);
@@ -3036,6 +3182,7 @@ function paintIdleVisualizer() {
   visualizerState.energy = 0;
   visualizerState.bands = [0, 0, 0];
   visualizerState.glitchReveal = 0;
+  resetSiennaDynamics(true);
   renderVisualizer(performance.now(), false);
 }
 
@@ -3044,6 +3191,7 @@ document.addEventListener('visibilitychange', () => {
     if (visualizerFrame !== null) cancelAnimationFrame(visualizerFrame);
     visualizerFrame = null;
     visualizerState.lastTime = 0;
+    resetSiennaDynamics(true);
   } else if (visualizerStarted) {
     startVisualizerLoop();
   } else {
@@ -3054,6 +3202,7 @@ document.addEventListener('freeze', () => {
   if (visualizerFrame !== null) cancelAnimationFrame(visualizerFrame);
   visualizerFrame = null;
   visualizerState.lastTime = 0;
+  resetSiennaDynamics(true);
 });
 document.addEventListener('resume', () => {
   if (visualizerFrame !== null) cancelAnimationFrame(visualizerFrame);
@@ -3062,6 +3211,7 @@ document.addEventListener('resume', () => {
   if (visualizerStarted) startVisualizerLoop(); else paintIdleVisualizer();
 });
 document.addEventListener('raventhemechange', () => {
+  if (document.documentElement.dataset.theme !== 'sienna') resetSiennaDynamics(true);
   if (visualizerStarted) startVisualizerLoop(); else paintIdleVisualizer();
 });
 window.addEventListener('resize', () => {
@@ -3071,10 +3221,12 @@ reduceMotion.addEventListener('change', () => {
   if (visualizerFrame !== null) cancelAnimationFrame(visualizerFrame);
   visualizerFrame = null;
   visualizerState.lastTime = 0;
+  resetSiennaDynamics(true);
   if (visualizerStarted) startVisualizerLoop(); else paintIdleVisualizer();
 });
 audio.addEventListener('play', startVisualizerLoop);
 audio.addEventListener('pause', () => {
+  resetSiennaDynamics(true);
   if (reduceMotion.matches) renderVisualizer(performance.now(), true);
 });
 
