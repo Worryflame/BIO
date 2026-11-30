@@ -2596,6 +2596,7 @@ const tracks = [
 const audio = new Audio();
 let currentTrack = 0;
 let audioCtx, analyser, source, dataArray, bufferLength;
+let siennaAnalyser, siennaFrequencyData, siennaTimeData, siennaBandBins;
 let visualizerStarted = false;
 let visualizerFrame = null;
 let autoAdvanceTimer = null;
@@ -2764,6 +2765,8 @@ const visualizerState = {
   siennaKickCooldown: 0,
   siennaOnsetGuard: 0,
   siennaSpectrumTargets: [0, 0, 0, 0, 0, 0, 0, 0, 0],
+  siennaSpectrumRaw: [0, 0, 0, 0, 0, 0, 0, 0, 0],
+  siennaSpectrumContrast: [0, 0, 0, 0, 0, 0, 0, 0, 0],
   siennaSpectrum: [0, 0, 0, 0, 0, 0, 0, 0, 0],
   siennaSpectrumVelocity: [0, 0, 0, 0, 0, 0, 0, 0, 0],
   siennaSlosh: [0, 0, 0],
@@ -2789,6 +2792,26 @@ function initVisualizer() {
     analyser.smoothingTimeConstant = 0.82;
     bufferLength = analyser.frequencyBinCount;
     dataArray = new Uint8Array(bufferLength);
+
+    // Sienna uses a higher-resolution, read-only analysis branch from the
+    // existing MediaElementSource. It is intentionally not connected to the
+    // destination, so it cannot duplicate or amplify audible output.
+    siennaAnalyser = audioCtx.createAnalyser();
+    siennaAnalyser.fftSize = 2048;
+    siennaAnalyser.smoothingTimeConstant = .22;
+    siennaAnalyser.minDecibels = -120;
+    siennaAnalyser.maxDecibels = -20;
+    source.connect(siennaAnalyser);
+    siennaFrequencyData = new Float32Array(siennaAnalyser.frequencyBinCount);
+    siennaTimeData = new Float32Array(siennaAnalyser.fftSize);
+    const bandEdges = [30, 60, 110, 190, 330, 570, 1000, 1800, 3400, 7000];
+    const hzPerBin = audioCtx.sampleRate / siennaAnalyser.fftSize;
+    siennaBandBins = bandEdges.slice(0, -1).map((startHz, index) => {
+      const endHz = bandEdges[index + 1];
+      const start = Math.max(1, Math.floor(startHz / hzPerBin));
+      const end = Math.max(start + 1, Math.ceil(endHz / hzPerBin));
+      return [start, Math.min(end, siennaFrequencyData.length)];
+    });
   }
   if (audioCtx.state === 'suspended') audioCtx.resume().catch(() => {});
   startVisualizerLoop();
@@ -2826,6 +2849,8 @@ function resetSiennaDynamics(clearEnvelope) {
     visualizerState.siennaBassFast = 0;
     visualizerState.siennaBassSlow = 0;
     visualizerState.siennaSpectrumTargets.fill(0);
+    visualizerState.siennaSpectrumRaw.fill(0);
+    visualizerState.siennaSpectrumContrast.fill(0);
     visualizerState.siennaSpectrum.fill(0);
     visualizerState.siennaSpectrumVelocity.fill(0);
     visualizerState.siennaSlosh.fill(0);
@@ -2835,16 +2860,26 @@ function resetSiennaDynamics(clearEnvelope) {
 
 function spawnSiennaDroplets(accent) {
   const available = Math.max(0, 12 - visualizerState.siennaDroplets.length);
+  if (!available) return false;
   const count = Math.min(available, accent > .72 ? 4 : accent > .42 ? 3 : 2);
   const serialBase = visualizerState.siennaDropSerial;
-  const eventId = ++visualizerState.siennaDropEventSerial;
-  let peakIndex = 0;
-  let peakDrive = -Infinity;
+  const candidates = [];
   for (let index = 0; index < 5; index++) {
-    const drive = visualizerState.siennaSpectrum[index]
-      + Math.max(0, visualizerState.siennaSpectrumVelocity[index]) * .08;
-    if (drive > peakDrive) { peakDrive = drive; peakIndex = index; }
+    const drive = visualizerState.siennaSpectrumTargets[index]
+      + Math.max(0, visualizerState.siennaSpectrumVelocity[index]) * .12
+      + visualizerState.siennaSpectrumContrast[index] * .65;
+    const left = index ? visualizerState.siennaSpectrumTargets[index - 1] : 0;
+    const right = index < 8 ? visualizerState.siennaSpectrumTargets[index + 1] : 0;
+    if (drive > .24 && visualizerState.siennaSpectrumTargets[index] >= left * .9
+        && visualizerState.siennaSpectrumTargets[index] >= right * .9) {
+      candidates.push({ index, drive });
+    }
   }
+  if (!candidates.length) return false;
+  const eventId = ++visualizerState.siennaDropEventSerial;
+  candidates.sort((a, b) => b.drive - a.drive);
+  const sourceChoice = candidates[0];
+  const peakIndex = sourceChoice.index;
   const peakX = .1 + peakIndex * .1;
   visualizerState.siennaSpectrumVelocity[peakIndex] += 1.8 + accent * 2.8;
   if (peakIndex > 0) visualizerState.siennaSpectrumVelocity[peakIndex - 1] += accent * .55;
@@ -2877,52 +2912,69 @@ function spawnSiennaDroplets(accent) {
       life: 2.15 + accent * .2 + index * .03
     });
   }
+  return visualizerState.siennaDropSerial > serialBase;
 }
 
 function sampleSiennaAudio(dt) {
   let levelTarget = 0;
   let bassTarget = 0;
   let spectralFlux = 0;
+  let absoluteGate = 0;
   const spectrumTargets = new Array(9).fill(0);
-  const playing = analyser && dataArray && !audio.paused && !audio.ended;
+  const playing = siennaAnalyser && siennaFrequencyData && siennaTimeData
+    && !audio.paused && !audio.ended;
   if (playing) {
-    let totalPower = 0;
-    let totalCount = 0;
-    let bassPower = 0;
-    let bassCount = 0;
-    const totalEnd = Math.min(72, dataArray.length);
-    for (let index = 1; index < totalEnd; index++) {
-      const squared = dataArray[index] * dataArray[index];
-      totalPower += squared;
-      totalCount++;
-      if (index < 14) {
-        bassPower += squared;
-        bassCount++;
+    siennaAnalyser.getFloatFrequencyData(siennaFrequencyData);
+    siennaAnalyser.getFloatTimeDomainData(siennaTimeData);
+    let pcmPower = 0;
+    for (const sample of siennaTimeData) pcmPower += sample * sample;
+    const pcmRms = Math.sqrt(pcmPower / Math.max(1, siennaTimeData.length));
+    levelTarget = Math.pow(Math.max(0, Math.min(1, (pcmRms - .006) / .32)), .78);
+    // Reject numerical silence without applying a second loudness envelope
+    // to bands that already carry their absolute signal magnitude.
+    const audible = Math.max(0, Math.min(1, (pcmRms - .002) / .01));
+    absoluteGate = audible * audible * (3 - 2 * audible);
+
+    const linearBands = siennaBandBins.map(([start, end], group) => {
+      let power = 0;
+      let count = 0;
+      for (let index = start; index < end; index++) {
+        const db = siennaFrequencyData[index];
+        if (!Number.isFinite(db)) continue;
+        power += Math.pow(10, db / 10);
+        count++;
       }
-      const previous = visualizerState.siennaPreviousSpectrum[index];
-      const rise = Math.max(0, dataArray[index] - previous) / 255;
-      spectralFlux += rise * (index < 18 ? 1.65 : .42);
-      visualizerState.siennaPreviousSpectrum[index] = dataArray[index];
-    }
-    const absoluteLevel = Math.sqrt(totalPower / Math.max(1, totalCount)) / 255;
-    const absoluteBass = Math.sqrt(bassPower / Math.max(1, bassCount)) / 255;
-    levelTarget = Math.pow(Math.max(0, Math.min(1, (absoluteLevel - .035) / .74)), 1.45);
-    bassTarget = Math.pow(Math.max(0, Math.min(1, (absoluteBass - .04) / .76)), 1.65);
-    const spectrumRanges = [[1,4],[4,7],[7,11],[11,16],[16,23],[23,32],[32,44],[44,60],[60,84]];
-    for (let group = 0; group < spectrumRanges.length; group++) {
-      const [start, end] = spectrumRanges[group];
-      let groupPower = 0;
-      let groupCount = 0;
-      for (let index = start; index < Math.min(end, dataArray.length); index++) {
-        groupPower += dataArray[index] * dataArray[index];
-        groupCount++;
-      }
-      const absolute = Math.sqrt(groupPower / Math.max(1, groupCount)) / 255;
-      spectrumTargets[group] = Math.pow(Math.max(0, Math.min(1,
-        (absolute - .035) / (.78 - group * .018))), 1.35);
+      const meanPower = count ? power / count : 0;
+      // Work from linear RMS magnitude after power aggregation. This keeps
+      // absolute level while avoiding the severe dilution of narrow tonal
+      // energy across wider logarithmic bands.
+      const magnitude = Math.sqrt(meanPower);
+      const compression = group < 3 ? 180 : 240;
+      const compressed = Math.log1p(magnitude * compression)
+        / Math.log1p(compression);
+      return Math.max(0, Math.min(1, compressed));
+    });
+    bassTarget = Math.max(linearBands[0], linearBands[1], linearBands[2] * .72)
+      * levelTarget;
+    for (let group = 0; group < linearBands.length; group++) {
+      spectrumTargets[group] = linearBands[group];
+      const previous = visualizerState.siennaPreviousSpectrum[group];
+      const rise = Math.max(0, linearBands[group] - previous);
+      spectralFlux += rise * (group < 4 ? 1.5 : .48);
+      visualizerState.siennaPreviousSpectrum[group] = linearBands[group];
     }
   }
-  visualizerState.siennaSpectrumTargets = spectrumTargets;
+  visualizerState.siennaSpectrumRaw = spectrumTargets.slice();
+  const contrastedTargets = spectrumTargets.map((value, index) => {
+    const left = index ? spectrumTargets[index - 1] : value * .45;
+    const right = index < spectrumTargets.length - 1 ? spectrumTargets[index + 1] : value * .45;
+    const localFloor = (left + right) * .5;
+    const contrast = Math.max(0, value - localFloor * .78);
+    const shaped = value * .48 + contrast * 1.12;
+    visualizerState.siennaSpectrumContrast[index] = contrast * absoluteGate;
+    return Math.min(1.18, shaped * absoluteGate);
+  });
+  visualizerState.siennaSpectrumTargets = contrastedTargets;
 
   const releaseScale = playing ? 1 : 1.65;
   visualizerState.siennaLevel = followValue(visualizerState.siennaLevel, levelTarget, dt, .075, .34 * releaseScale);
@@ -2948,12 +3000,14 @@ function sampleSiennaAudio(dt) {
     && visualizerState.siennaKickCooldown <= 0
     && bassTarget > .18
     && visualizerState.siennaBass > .2
-    && (visualizerState.siennaAccent > .17 || visualizerState.siennaFlux > .055);
+    && visualizerState.siennaAccent > .2
+    && (visualizerState.siennaFlux > .105 || bassStep > .035);
   if (canToss) {
     const tossStrength = Math.max(visualizerState.siennaAccent,
       Math.min(1, visualizerState.siennaBass * .62 + visualizerState.siennaFlux * 1.5));
-    spawnSiennaDroplets(tossStrength);
-    visualizerState.siennaKickCooldown = .085 + (1 - tossStrength) * .075;
+    if (spawnSiennaDroplets(tossStrength)) {
+      visualizerState.siennaKickCooldown = .16 + (1 - tossStrength) * .1;
+    }
   }
   if (reduceMotion.matches) visualizerState.siennaDroplets.length = 0;
 }
@@ -3001,17 +3055,18 @@ function liquidRadiusAt(x, layer, side) {
     const response = Math.max(0, visualizerState.siennaSpectrum[index]);
     const velocity = Math.max(0, visualizerState.siennaSpectrumVelocity[index]);
     const center = .1 + index * .1 + (layer ? -.006 : .004);
-    const coreWidth = .043 + response * .012;
-    const neckWidth = .075 + response * .018;
+    const contrast = visualizerState.siennaSpectrumContrast[index];
+    const coreWidth = .032 + response * .01;
+    const neckWidth = .052 + response * .012;
     const core = Math.exp(-Math.pow((x - center) / coreWidth, 2));
     const neck = Math.exp(-Math.pow((x - center) / neckWidth, 2));
     if (side === 'upper') {
       const lowAccent = index < 4 ? accent * response * (1.9 - index * .22) : 0;
-      body += neck * response * 6.2;
-      body += core * (response * 14.5 + velocity * 2.1 + lowAccent * 5.2);
+      body += neck * (response * 6.4 + contrast * 3.4);
+      body += core * (response * 24 + contrast * 16 + velocity * 3.5 + lowAccent * 5.2);
     } else {
-      body += neck * (response * 1.15 + pool * response * .45);
-      body -= core * Math.min(1.35, response * .75 + velocity * .08);
+      body += neck * (response * .75 + pool * response * .3);
+      body -= core * Math.min(1.55, response * .88 + contrast * .45 + velocity * .09);
     }
   }
   if (side === 'lower') body = Math.max(2.5, body);
@@ -3101,8 +3156,8 @@ function drawSiennaLiquid(width, height) {
 function updateSiennaMotion(dt) {
   for (let index = 0; index < visualizerState.siennaSpectrum.length; index++) {
     const target = visualizerState.siennaSpectrumTargets[index];
-    const spring = 18 + index * .45;
-    const damping = 6.1 + index * .12;
+    const spring = 25 + index * .55;
+    const damping = 7.3 + index * .14;
     visualizerState.siennaSpectrumVelocity[index] +=
       (target - visualizerState.siennaSpectrum[index]) * spring * dt;
     visualizerState.siennaSpectrumVelocity[index] *= Math.exp(-damping * dt);
