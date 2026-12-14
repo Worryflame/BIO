@@ -2767,6 +2767,8 @@ const visualizerState = {
   siennaSpectrumTargets: [0, 0, 0, 0, 0, 0, 0, 0, 0],
   siennaSpectrumRaw: [0, 0, 0, 0, 0, 0, 0, 0, 0],
   siennaSpectrumContrast: [0, 0, 0, 0, 0, 0, 0, 0, 0],
+  siennaSpectrumDrive: [0, 0, 0, 0, 0, 0, 0, 0, 0],
+  siennaSwell: 0,
   siennaSpectrum: [0, 0, 0, 0, 0, 0, 0, 0, 0],
   siennaSpectrumVelocity: [0, 0, 0, 0, 0, 0, 0, 0, 0],
   siennaSlosh: [0, 0, 0],
@@ -2851,6 +2853,8 @@ function resetSiennaDynamics(clearEnvelope) {
     visualizerState.siennaSpectrumTargets.fill(0);
     visualizerState.siennaSpectrumRaw.fill(0);
     visualizerState.siennaSpectrumContrast.fill(0);
+    visualizerState.siennaSpectrumDrive.fill(0);
+    visualizerState.siennaSwell = 0;
     visualizerState.siennaSpectrum.fill(0);
     visualizerState.siennaSpectrumVelocity.fill(0);
     visualizerState.siennaSlosh.fill(0);
@@ -2881,9 +2885,8 @@ function spawnSiennaDroplets(accent) {
   const sourceChoice = candidates[0];
   const peakIndex = sourceChoice.index;
   const peakX = .1 + peakIndex * .1;
-  visualizerState.siennaSpectrumVelocity[peakIndex] += 1.8 + accent * 2.8;
-  if (peakIndex > 0) visualizerState.siennaSpectrumVelocity[peakIndex - 1] += accent * .55;
-  if (peakIndex < 8) visualizerState.siennaSpectrumVelocity[peakIndex + 1] += accent * .55;
+  // A detached drop must not jab the surface spring. The body receives its
+  // broad musical impulse independently, even when no drop can be emitted.
   for (let index = 0; index < count; index++) {
     const serial = visualizerState.siennaDropSerial++;
     const width = Math.max(1, canvas.offsetWidth);
@@ -2970,7 +2973,7 @@ function sampleSiennaAudio(dt) {
     const right = index < spectrumTargets.length - 1 ? spectrumTargets[index + 1] : value * .45;
     const localFloor = (left + right) * .5;
     const contrast = Math.max(0, value - localFloor * .78);
-    const shaped = value * .48 + contrast * 1.12;
+    const shaped = value * .3 + contrast * 1.65;
     visualizerState.siennaSpectrumContrast[index] = contrast * absoluteGate;
     return Math.min(1.18, shaped * absoluteGate);
   });
@@ -3046,27 +3049,28 @@ function liquidRadiusAt(x, layer, side) {
   const motionScale = reduceMotion.matches ? 0 : 1;
   const level = visualizerState.siennaLevel * motionScale;
   const bass = visualizerState.siennaBass * motionScale;
-  const accent = visualizerState.siennaAccent * motionScale;
+  const swell = visualizerState.siennaSwell * motionScale;
   const taper = Math.pow(Math.max(0, Math.sin(Math.PI * x)), .52);
   const pool = Math.max(0, visualizerState.siennaSlosh[2]);
   const quietSwell = Math.exp(-Math.pow((x - .5) / .3, 2));
-  let body = 4 + quietSwell * level * 2.5;
+  let body = 4 + quietSwell * (level * 2.5 + swell * 3);
   for (let index = 0; index < visualizerState.siennaSpectrum.length; index++) {
     const response = Math.max(0, visualizerState.siennaSpectrum[index]);
-    const velocity = Math.max(0, visualizerState.siennaSpectrumVelocity[index]);
     const center = .1 + index * .1 + (layer ? -.006 : .004);
-    const contrast = visualizerState.siennaSpectrumContrast[index];
-    const coreWidth = .032 + response * .01;
-    const neckWidth = .052 + response * .012;
+    // Derive prominence from the inertial surface, never the raw FFT frame.
+    const left = index ? Math.max(0, visualizerState.siennaSpectrum[index - 1]) : response * .45;
+    const right = index < 8 ? Math.max(0, visualizerState.siennaSpectrum[index + 1]) : response * .45;
+    const contrast = Math.max(0, response - (left + right) * .39);
+    const coreWidth = .039 + Math.min(1, response) * .009;
+    const neckWidth = .071 + Math.min(1, response) * .012;
     const core = Math.exp(-Math.pow((x - center) / coreWidth, 2));
     const neck = Math.exp(-Math.pow((x - center) / neckWidth, 2));
     if (side === 'upper') {
-      const lowAccent = index < 4 ? accent * response * (1.9 - index * .22) : 0;
-      body += neck * (response * 6.4 + contrast * 3.4);
-      body += core * (response * 24 + contrast * 16 + velocity * 3.5 + lowAccent * 5.2);
+      body += neck * (response * 7 + swell * response * 8);
+      body += core * (response * 33 + contrast * 43 + swell * response * 22);
     } else {
       body += neck * (response * .75 + pool * response * .3);
-      body -= core * Math.min(1.55, response * .88 + contrast * .45 + velocity * .09);
+      body -= core * Math.min(1.55, response * .88 + contrast * .45);
     }
   }
   if (side === 'lower') body = Math.max(2.5, body);
@@ -3087,7 +3091,7 @@ function getSiennaSurfaceY(x, width, height, layer) {
 }
 
 function buildLiquidLayer(width, height, layer) {
-  const steps = 30;
+  const steps = 60;
   const inset = Math.min(48, width * .085);
   const liquidWidth = width - inset * 2;
   const upper = [];
@@ -3154,16 +3158,30 @@ function drawSiennaLiquid(width, height) {
 }
 
 function updateSiennaMotion(dt) {
-  for (let index = 0; index < visualizerState.siennaSpectrum.length; index++) {
-    const target = visualizerState.siennaSpectrumTargets[index];
-    const spring = 25 + index * .55;
-    const damping = 7.3 + index * .14;
-    visualizerState.siennaSpectrumVelocity[index] +=
-      (target - visualizerState.siennaSpectrum[index]) * spring * dt;
-    visualizerState.siennaSpectrumVelocity[index] *= Math.exp(-damping * dt);
-    visualizerState.siennaSpectrum[index] += visualizerState.siennaSpectrumVelocity[index] * dt;
-    visualizerState.siennaSpectrum[index] = Math.max(-.08, Math.min(1.45,
-      visualizerState.siennaSpectrum[index]));
+  // Fast onset detection stays in sampleSiennaAudio. Rendering has a separate
+  // attack/decay and lightly coupled springs: a broad rise, then a soft return.
+  // Fixed small substeps keep the Sienna integrator stable on slower frames.
+  const steps = Math.max(1, Math.ceil(dt / (1 / 120)));
+  const step = dt / steps;
+  for (let substep = 0; substep < steps; substep++) {
+    visualizerState.siennaSwell = followValue(visualizerState.siennaSwell,
+      visualizerState.siennaAccent * Math.min(1, visualizerState.siennaBass * 2),
+      step, .12, .46);
+    for (let index = 0; index < visualizerState.siennaSpectrum.length; index++) {
+      const targets = visualizerState.siennaSpectrumTargets;
+      const target = targets[index] * .94
+        + (targets[Math.max(0, index - 1)] + targets[Math.min(8, index + 1)]) * .03;
+      visualizerState.siennaSpectrumDrive[index] = followValue(
+        visualizerState.siennaSpectrumDrive[index], target, step, .075, .24);
+      const spring = 64;
+      const damping = 10.8;
+      visualizerState.siennaSpectrumVelocity[index] +=
+        ((visualizerState.siennaSpectrumDrive[index] - visualizerState.siennaSpectrum[index])
+          * spring - visualizerState.siennaSpectrumVelocity[index] * damping) * step;
+      visualizerState.siennaSpectrum[index] += visualizerState.siennaSpectrumVelocity[index] * step;
+      visualizerState.siennaSpectrum[index] = Math.max(-.08, Math.min(1.45,
+        visualizerState.siennaSpectrum[index]));
+    }
   }
   visualizerState.siennaSlosh[2] = followValue(visualizerState.siennaSlosh[2],
     visualizerState.siennaLevel * .42, dt, .16, .48);
@@ -3192,6 +3210,8 @@ function updateSiennaMotion(dt) {
 
 function siennaMotionRemaining() {
   return visualizerState.siennaLevel > .004
+    || visualizerState.siennaSwell > .004
+    || visualizerState.siennaSpectrumDrive.some(value => Math.abs(value) > .004)
     || visualizerState.siennaBass > .004
     || visualizerState.siennaAccent > .004
     || visualizerState.siennaFlux > .004
@@ -3211,6 +3231,8 @@ function finishSiennaRest() {
   visualizerState.siennaAccent = 0;
   visualizerState.siennaFlux = 0;
   visualizerState.siennaSpectrumTargets.fill(0);
+  visualizerState.siennaSpectrumDrive.fill(0);
+  visualizerState.siennaSwell = 0;
   visualizerState.siennaSpectrum.fill(0);
   visualizerState.siennaSpectrumVelocity.fill(0);
   visualizerState.siennaSlosh.fill(0);
